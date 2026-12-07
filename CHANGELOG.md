@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fix a lost wakeup between concurrent `ensure_started_child/3` or `rehome_child/3` callers for one key. A caller arriving while the caller ahead of it was handing its result to the waiters found that caller still registered, waited for a result that had already been sent, and returned `{:error, :timeout}` after its whole timeout although the server was running (for `rehome_child/3`: waited at least 30 seconds, then rehomed a second time). The caller ahead now gives up the key before it hands out its result, so a late caller runs the lookup itself.
+
 ## 0.1.8 (2026-11-19)
 
 - Add durable state machines backed by native `:gen_statem`. A module selects `GenServer` or `:gen_statem` with the `:behaviour` option (`GenServer` stays the default), and state machines use the same supervisor, persistence, placement and lifecycle APIs. Both `handle_event_function` and `state_functions` callback modes are supported, with state-entry callbacks; the state name and data are persisted together as `{state_name, data}` through `dump_state/1` and `load_state/2`.

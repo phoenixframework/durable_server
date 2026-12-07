@@ -2635,19 +2635,25 @@ defmodule DurableServer.Supervisor do
       {:ok, _owner_pid} ->
         report_singleflight_diagnostic(supervisor, diagnostics, :leader)
 
-        try do
-          result = fun.()
+        # Ownership ends before the waiters are told. A waiter only waits once
+        # it has registered and then still found this owner, so it registered
+        # before the dispatch and is told. A caller that arrives later finds no
+        # owner and retries; it would otherwise wait for a completion that was
+        # already sent.
+        result =
+          try do
+            fun.()
+          after
+            safe_registry_unregister(owner_registry, singleflight_key)
+          end
 
-          dispatch_ensure_started_singleflight_result(
-            waiters_registry,
-            singleflight_key,
-            result
-          )
+        dispatch_ensure_started_singleflight_result(
+          waiters_registry,
+          singleflight_key,
+          result
+        )
 
-          {:result, result}
-        after
-          safe_registry_unregister(owner_registry, singleflight_key)
-        end
+        {:result, result}
 
       {:error, {:already_registered, owner_pid}} ->
         report_singleflight_diagnostic(supervisor, diagnostics, :waiter)

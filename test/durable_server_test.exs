@@ -50,6 +50,18 @@ defmodule DurableServerTest do
     Process.demonitor(ref, [:flush])
   end
 
+  defp burst_caller(supervisor_name, child_spec) do
+    receive do
+      {:burst, from, burst_ref} ->
+        result = DurableServer.Supervisor.ensure_started_child(supervisor_name, child_spec)
+        send(from, {burst_ref, self(), result})
+        burst_caller(supervisor_name, child_spec)
+
+      :stop ->
+        :ok
+    end
+  end
+
   defp start_test_supervisor(extra_opts \\ []) do
     unique_id = "#{System.system_time(:microsecond)}_#{DurableServer.UUID.uuid4()}"
     supervisor_name = :"test_supervisor_#{unique_id}"
@@ -3998,6 +4010,137 @@ defmodule DurableServerTest do
       ref = Process.monitor(blocked_pid)
       assert :ok = DurableServer.Supervisor.terminate_child(supervisor_name, blocked_pid)
       assert_receive {:DOWN, ^ref, :process, ^blocked_pid, _reason}, 2_000
+    end
+
+    test "ensure_started_child caller arriving while the leader dispatches does not wait out its timeout",
+         %{supervisor_name: supervisor_name, prefix: _prefix} do
+      key = "ensure-dispatch-window-#{DurableServer.UUID.uuid4()}"
+      child_spec = {TestServer, key: key, initial_state: %{}}
+      singleflight_key = {:ensure_started_child, key, TestServer}
+      waiters_registry = :"durable_sf_waiters_#{supervisor_name}"
+      parent = self()
+
+      {:ok, {server_pid, _meta}} =
+        DurableServer.Supervisor.start_child(supervisor_name, child_spec)
+
+      leader_pid =
+        spawn_link(fn ->
+          receive do
+            :lead -> :ok
+          end
+
+          result = DurableServer.Supervisor.ensure_started_child(supervisor_name, child_spec)
+          send(parent, {:leader_result, self(), result})
+        end)
+
+      # The gate holds the first and the last waiter entry of the key, with
+      # entries nobody reads in between. Its first completion suspends the
+      # leader, which is then still dispatching unless the last one has arrived.
+      gate_pid =
+        spawn_link(fn ->
+          Process.flag(:priority, :high)
+          first_ref = make_ref()
+          last_ref = make_ref()
+          unread_alias = :erlang.alias()
+          :erlang.unalias(unread_alias)
+
+          {:ok, _} = Registry.register(waiters_registry, singleflight_key, {first_ref, self()})
+
+          for _ <- 1..100_000 do
+            {:ok, _} =
+              Registry.register(waiters_registry, singleflight_key, {make_ref(), unread_alias})
+          end
+
+          {:ok, _} = Registry.register(waiters_registry, singleflight_key, {last_ref, self()})
+          send(parent, {:gate_ready, self()})
+
+          receive do
+            {:singleflight_done, ^singleflight_key, ^first_ref, _result} ->
+              true = :erlang.suspend_process(leader_pid)
+          end
+
+          dispatching? =
+            receive do
+              {:singleflight_done, ^singleflight_key, ^last_ref, _result} -> false
+            after
+              0 -> true
+            end
+
+          send(parent, {:leader_suspended, self(), dispatching?})
+
+          receive do
+            :resume_leader -> true = :erlang.resume_process(leader_pid)
+          end
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:gate_ready, ^gate_pid}, 5_000
+      send(leader_pid, :lead)
+      assert_receive {:leader_suspended, ^gate_pid, dispatching?}, 5_000
+      assert dispatching?, "the leader finished dispatching before it could be suspended"
+
+      caller_pid =
+        spawn_link(fn ->
+          result = DurableServer.Supervisor.ensure_started_child(supervisor_name, child_spec)
+          send(parent, {:caller_result, self(), result})
+        end)
+
+      # The leader has told the waiters of that moment and cannot tell this
+      # caller. The caller must not wait for it.
+      assert_receive {:caller_result, ^caller_pid, {:ok, {^server_pid, _meta}}}, 2_000
+      refute_received {:leader_result, ^leader_pid, _result}
+
+      send(gate_pid, :resume_leader)
+      assert_receive {:leader_result, ^leader_pid, {:ok, {^server_pid, _meta}}}, 5_000
+      send(gate_pid, :stop)
+    end
+
+    test "bursts of concurrent ensure_started_child callers all find the running server", %{
+      supervisor_name: supervisor_name,
+      prefix: _prefix
+    } do
+      # A caller left waiting is woken by the next call for its key and by the
+      # exit of the leader it waits for. So the callers live on, each burst is
+      # followed by silence on its key, and several keys burst at once to keep
+      # the schedulers busy.
+      groups = System.schedulers_online()
+      callers = 6
+      bursts = 2_000
+
+      group_tasks =
+        for group <- 1..groups do
+          Task.async(fn ->
+            key = "ensure-burst-#{group}-#{DurableServer.UUID.uuid4()}"
+            child_spec = {TestServer, key: key, initial_state: %{}}
+
+            {:ok, {server_pid, _meta}} =
+              DurableServer.Supervisor.start_child(supervisor_name, child_spec)
+
+            caller_pids =
+              for _ <- 1..callers do
+                spawn_link(fn -> burst_caller(supervisor_name, child_spec) end)
+              end
+
+            for burst <- 1..bursts do
+              burst_ref = make_ref()
+              Enum.each(caller_pids, &send(&1, {:burst, self(), burst_ref}))
+
+              for caller_pid <- caller_pids do
+                assert_receive {^burst_ref, ^caller_pid, result}, 10_000
+
+                assert match?({:ok, {^server_pid, _meta}}, result),
+                       "group #{group}, burst #{burst}: #{inspect(result)}"
+              end
+            end
+
+            Enum.each(caller_pids, &send(&1, :stop))
+          end)
+        end
+
+      Task.await_many(group_tasks, 50_000)
     end
   end
 
