@@ -1,4 +1,4 @@
-## Unreleased
+## 0.1.9 (2026-12-08)
 
 - Fix a lost wakeup between concurrent `ensure_started_child/3` or `rehome_child/3` callers for one key. A caller arriving while the caller ahead of it was handing its result to the waiters found that caller still registered, waited for a result that had already been sent, and returned `{:error, :timeout}` after its whole timeout although the server was running (for `rehome_child/3`: waited at least 30 seconds, then rehomed a second time). The caller ahead now gives up the key before it hands out its result, so a late caller runs the lookup itself.
 
