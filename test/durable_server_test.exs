@@ -1829,11 +1829,12 @@ defmodule DurableServerTest do
     test "start_child rejects internal boot info child specs", %{
       supervisor_name: supervisor_name
     } do
+      # apply/3 keeps the deliberately malformed spec away from the compiler's
+      # type checker, which otherwise warns that the call can never succeed.
+      bad_spec = {TestServer, [key: "private-shape", initial_state: %{}], %{}}
+
       assert_raise ArgumentError, ~r/start_child expects/, fn ->
-        DurableServer.Supervisor.start_child(
-          supervisor_name,
-          {TestServer, [key: "private-shape", initial_state: %{}], %{}}
-        )
+        apply(DurableServer.Supervisor, :start_child, [supervisor_name, bad_spec])
       end
     end
 
