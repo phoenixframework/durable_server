@@ -1076,6 +1076,8 @@ defmodule DurableServer do
   end
 
   defp handle_ignore(%DurableServer{} = state, _init_from) do
+    state = %{state | permanent: false}
+
     case sync_to_storage(state, meta: %{status: :stopped_graceful}) do
       {:ok, %DurableServer{} = _new_state} ->
         send(state.init_reply_to, {state.init_from_ref, :ignore})
@@ -1302,6 +1304,7 @@ defmodule DurableServer do
       lock_epoch: next_lock_epoch(meta),
       old_vsn: old_vsn,
       user_state: user_state,
+      permanent: meta != nil and meta.permanent,
       module: module,
       behaviour: {callback_adapter(module), %{}},
       supervisor: supervisor_name,
