@@ -1507,6 +1507,48 @@ defmodule DurableServer do
   defp conditional_delete_opts(%StorageBackend{}, _etag), do: []
 
   @doc false
+  def __create_request__(supervisor_name, {module, init_arg}, config)
+      when is_atom(supervisor_name) and is_atom(module) do
+    %{prefix: prefix, storage_backend: store} = config
+    key = Keyword.fetch!(init_arg, :key)
+    create_ref = make_ref()
+
+    dumped_state =
+      init_arg
+      |> Keyword.fetch!(:initial_state)
+      |> module.dump_state()
+      |> validate_dumped_state!(module)
+
+    data = %StoredState{
+      vsn: module.__durable_server_config__().vsn,
+      state: dumped_state,
+      meta: %Meta{
+        supervisor: supervisor_name,
+        module: module,
+        status: :stopped_graceful,
+        permanent: true,
+        node_str: to_string(Node.self()),
+        last_heartbeat_at: System.system_time(:millisecond),
+        init_from_ref: create_ref
+      }
+    }
+
+    case StorageBackend.try_claim(store, prefix <> key, data) do
+      {:ok, {:claimed, _etag}} ->
+        :ok
+
+      {:error, :already_claimed} ->
+        case fetch_stored_state(store, %{key: key, prefix: prefix}, consistent: true) do
+          {:ok, %StoredState{meta: %Meta{init_from_ref: ^create_ref}}} -> :ok
+          _other -> {:error, :already_exists}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc false
   def __delete_request__(_supervisor, pid, timeout, _config)
       when is_pid(pid) and is_integer(timeout) do
     delete_by_pid(pid, timeout)

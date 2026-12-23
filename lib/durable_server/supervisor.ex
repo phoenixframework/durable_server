@@ -787,6 +787,46 @@ defmodule DurableServer.Supervisor do
   end
 
   @doc """
+  Stores a new DurableServer child without starting it.
+
+  Takes the same child spec as `start_child/3`.
+
+  The child is stored as permanent, so LifecycleManager starts it on a following
+  discovery pass, on any eligible node.
+
+  ## Returns
+
+  - `:ok` - The child is stored
+  - `{:error, :already_exists}` - The key has a stored state, which is left
+    unchanged. This includes a child that discovery doesn't start: one that is
+    stopped permanently, permanently crashed, cordoned, or being deleted.
+  - `{:error, :supervisor_unavailable}` - The local supervisor is not running or
+    is restarting
+  - `{:error, reason}` - The storage backend could not encode or write the state.
+    After a failed write, the child may still be stored.
+
+  ## Examples
+
+      :ok = DurableServer.Supervisor.create_child(
+        MyApp.DurableSup,
+        {MyServer, key: "server_1", initial_state: %{initial_value: 42}}
+      )
+  """
+  @spec create_child(atom(), {module(), keyword()}) :: :ok | {:error, term()}
+  def create_child(supervisor, {module, init_arg}) do
+    init_arg = validate_child_init_arg!(module, init_arg, "create_child")
+
+    with {:ok, config} <- fetch_config(supervisor) do
+      DurableServer.__create_request__(supervisor, {module, init_arg}, config)
+    end
+  end
+
+  def create_child(_supervisor, child_spec) do
+    raise ArgumentError,
+          "create_child expects {Module, key: \"...\", initial_state: %{...}}, got: #{inspect(child_spec)}"
+  end
+
+  @doc """
   Starts a DurableServer child process under this supervisor.
 
   New children are placed using the existing least-busy eligible-node ranking,
