@@ -135,6 +135,8 @@ defmodule DurableServer.Supervisor do
     When CPU usage reaches this threshold, new placements will be routed to other nodes.
   - `:max_memory` - Maximum memory usage percentage (1-100) before rejecting new children on this node.
     When memory usage reaches this threshold, new placements will be routed to other nodes.
+  - `:meter` - `{module, opts}` for a `DurableServer.Meter` that measures CPU and memory.
+    Default: `{DurableServer.Meter.System, []}`, which reads the operating system.
   - `:max_disk` - Maximum disk usage as `{percent, mount_point}` tuple (e.g., `{90, "/data"}`).
     When disk usage on the specified mount point reaches the threshold, new placements will be
     routed to other nodes. Unlike CPU and memory limits, disk limits are bypassed for sticky
@@ -3553,6 +3555,7 @@ defmodule DurableServer.Supervisor do
         :max_cpu,
         :max_memory,
         :max_disk,
+        :meter,
         :discovery_interval_ms,
         :initial_discovery_delay_ms,
         :discovery_burst_count,
@@ -3766,6 +3769,8 @@ defmodule DurableServer.Supervisor do
         val -> val
       end
 
+    meter = Keyword.get(opts, :meter, {DurableServer.Meter.System, []})
+
     # Start os_mon if resource limits configured
     if capacity_limits[:max_cpu] || capacity_limits[:max_memory] || capacity_limits[:max_disk] do
       case Application.ensure_all_started(:os_mon) do
@@ -3914,6 +3919,7 @@ defmodule DurableServer.Supervisor do
              config: config,
              circuit_breaker: circuit_breaker,
              capacity_limits: capacity_limits,
+             meter: meter,
              heartbeat_meta: heartbeat_meta},
             shutdown: shutdown_timeout
           ),
