@@ -123,6 +123,7 @@ defmodule DurableServer.LifecycleManager do
             heartbeat_reconcile_interval_ms: nil,
             heartbeat_subscription_ref: nil,
             capacity_limits: %{},
+            meter: nil,
             heartbeat_meta: nil,
             last_successful_heartbeat_at: nil,
             last_successful_heartbeat_monotonic_at: nil,
@@ -329,6 +330,8 @@ defmodule DurableServer.LifecycleManager do
     capacity_limits = Keyword.get(opts, :capacity_limits, %{})
     heartbeat_meta = Keyword.get(opts, :heartbeat_meta)
 
+    meter = Keyword.get(opts, :meter, {DurableServer.Meter.System, []})
+
     heartbeat_watchdog =
       Keyword.get(
         opts,
@@ -417,6 +420,7 @@ defmodule DurableServer.LifecycleManager do
       heartbeat_tracking_mode: config.heartbeat_tracking_mode,
       heartbeat_reconcile_interval_ms: config.heartbeat_reconcile_interval_ms,
       capacity_limits: capacity_limits,
+      meter: meter,
       heartbeat_meta: heartbeat_meta,
       heartbeat_watchdog: heartbeat_watchdog,
       discovery_diag_table: diagnostics_tab,
@@ -444,7 +448,8 @@ defmodule DurableServer.LifecycleManager do
     state =
       if capacity_limits != %{} do
         Process.send_after(self(), :check_resources, @resource_check_interval_ms)
-        update_resource_metrics(state)
+        {meter_module, meter_opts} = state.meter
+        update_resource_metrics(%{state | meter: {meter_module, meter_module.init(meter_opts)}})
       else
         state
       end
@@ -3112,8 +3117,8 @@ defmodule DurableServer.LifecycleManager do
   end
 
   defp update_resource_metrics(%LifecycleManager{supervisor_name: supervisor_name} = state) do
-    cpu = calculate_cpu_percent()
-    memory = calculate_memory_percent()
+    {meter_module, meter_state} = state.meter
+    {%{cpu: cpu, memory: memory}, meter_state} = meter_module.measure(meter_state)
     timestamp = System.monotonic_time(:second)
 
     %{ets_table: table_name} = DurableServer.Supervisor.__get_config__(supervisor_name)
@@ -3131,7 +3136,7 @@ defmodule DurableServer.LifecycleManager do
     # log warnings if at 90% of limit
     check_warning_thresholds(supervisor_name, cpu, memory, disk, limits)
 
-    state
+    %{state | meter: {meter_module, meter_state}}
   end
 
   defp check_warning_thresholds(supervisor_name, cpu, memory, disk, limits) do
@@ -3156,32 +3161,6 @@ defmodule DurableServer.LifecycleManager do
         "Disk usage high on #{Node.self()} for supervisor #{supervisor_name}: #{disk}% on #{max_disk.mount_point} (limit: #{max_disk.percent}%)"
       )
     end
-  end
-
-  defp calculate_cpu_percent do
-    avg1 = :cpu_sup.avg1()
-    num_cores = :erlang.system_info(:logical_processors_available)
-    Float.round(avg1 / (num_cores * 256) * 100, 1)
-  rescue
-    error ->
-      Logger.warning("Failed to get CPU usage: #{inspect(error)}")
-      0.0
-  end
-
-  defp calculate_memory_percent do
-    data = :memsup.get_system_memory_data()
-    total = Keyword.fetch!(data, :total_memory)
-
-    available =
-      Keyword.get(data, :available_memory) ||
-        Keyword.fetch!(data, :free_memory) + Keyword.get(data, :cached_memory, 0)
-
-    used = total - available
-    Float.round(used / total * 100, 1)
-  rescue
-    error ->
-      Logger.warning("Failed to get memory usage: #{inspect(error)}")
-      0.0
   end
 
   defp calculate_disk_percent(mount_point) do
